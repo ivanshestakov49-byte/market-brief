@@ -79,3 +79,32 @@ class Tests(unittest.TestCase):
         chat['id'] = 2
         bot.handle({'chat':chat,'text':'/last'}, db)
         self.assertIn('пока нет', tg.call_args.kwargs['text'])
+
+    @patch('bot.time.time')
+    def test_quota(self, clock):
+        db = sqlite3.connect(':memory:')
+        clock.return_value = 0
+        for i in range(3):
+            self.assertIsNone(bot.reserve_gemini(db, 1))
+        self.assertIn('минутный', bot.reserve_gemini(db, 2))
+        clock.return_value = 60
+        for i in range(2):
+            self.assertIsNone(bot.reserve_gemini(db, 1))
+        self.assertIn('24 часа', bot.reserve_gemini(db, 1))
+        for i in range(25):
+            clock.return_value += 61
+            self.assertIsNone(bot.reserve_gemini(db, i+2))
+        self.assertIn('24 часа', bot.reserve_gemini(db, 99))
+        clock.return_value = 86400
+        self.assertIsNone(bot.reserve_gemini(db, 1))
+
+    @patch('bot.post', side_effect=TimeoutError)
+    def test_gemini_block(self, post):
+        bot.os.environ['GEMINI_API_KEY'] = 'test'
+        db = sqlite3.connect(':memory:')
+        for i in range(3):
+            bot.report(SAMPLE, db, i)
+        text = bot.report(SAMPLE, db, 42)
+        self.assertIn('минутный', text)
+        self.assertIn('по правилам', text)
+        self.assertEqual(post.call_count, 3)
