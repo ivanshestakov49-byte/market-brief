@@ -61,7 +61,7 @@ class Tests(unittest.TestCase):
         post.reset_mock()
         post.return_value = {'candidates': []}
         self.assertIn('по правилам', bot.report(SAMPLE))
-        post.assert_called_once()
+        self.assertEqual(post.call_count, 2)
 
     @patch('bot.urlopen')
     @patch('bot.telegram')
@@ -103,3 +103,26 @@ class Tests(unittest.TestCase):
         bot.os.environ['GEMINI_API_KEY'] = 'test'
         post.side_effect = bot.HTTPError('https://example.org', 503, 'unavailable', {}, io.BytesIO())
         self.assertIn('по правилам', bot.report(SAMPLE))
+
+    @patch('bot.post')
+    def test_timeout_retry(self, post):
+        bot.os.environ['GEMINI_API_KEY'] = 'test'
+        choices = [['low',0],['waste',0],['ads',0],['ads',1],['over',0]]
+        part = {'text': json.dumps({'choices': choices})}
+        post.side_effect = [TimeoutError(), {'candidates':[{'content':{'parts':[part]}}]}]
+        self.assertIn('(Gemini)', bot.report(SAMPLE))
+        self.assertEqual([call.args[-1] for call in post.call_args_list], [30, 30])
+
+    @patch('bot.telegram')
+    @patch('bot.report')
+    def test_wait_message(self, report, tg):
+        import time
+        db = sqlite3.connect(':memory:')
+        self.addCleanup(db.close)
+        db.execute('CREATE TABLE reports(id INTEGER PRIMARY KEY, chat INTEGER, body TEXT)')
+        tg.return_value = {'message_id': 44}
+        report.side_effect = lambda *args: time.sleep(5.3) or 'готово'
+        bot.handle({'chat':{'type':'private','id':10},'text':'/demo'}, db)
+        self.assertEqual(tg.call_count, 2)
+        self.assertIn('Обрабатываю', tg.call_args_list[0].kwargs['text'])
+        tg.assert_called_with('editMessageText', chat_id=10, message_id=44, text='готово')
