@@ -25,22 +25,34 @@ def post(url, data, headers=None, timeout=30):
 
 
 def recommend(signals):
-    key = os.getenv('OPENAI_API_KEY')
+    gemini = os.getenv('GEMINI_API_KEY')
+    key = gemini or os.getenv('OPENAI_API_KEY')
     if not key or not signals:
         return None
     items = [dict(facts=reasons, options={k: ACTIONS[k] for k in reasons})
              for _, _, _, reasons in signals[:5]]
     try:
-        response = post('https://api.openai.com/v1/chat/completions', {
-            'model': os.getenv('OPENAI_MODEL', 'gpt-5.4-mini'),
-            'messages': [{'role': 'system', 'content': PROMPT},
-                         {'role': 'user', 'content': json.dumps(items, ensure_ascii=False)}],
-            'response_format': {'type': 'json_object'}, 'store': False,
-            'reasoning_effort': 'none', 'max_completion_tokens': 400
-        }, {'Authorization': 'Bearer ' + key}, 10)
-        usage = response.get('usage', {})
-        print('Токены вход/выход', usage.get('prompt_tokens'), usage.get('completion_tokens'))
-        result = json.loads(response['choices'][0]['message']['content'])['choices']
+        payload = json.dumps(items, ensure_ascii=False)
+        if gemini:
+            response = post(
+                'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent',
+                {'systemInstruction': {'parts': [{'text': PROMPT}]},
+                 'contents': [{'role': 'user', 'parts': [{'text': payload}]}],
+                 'generationConfig': {'responseMimeType': 'application/json'}},
+                {'x-goog-api-key': gemini}, 10)
+            content = response['candidates'][0]['content']['parts'][0]['text']
+        else:
+            response = post('https://api.openai.com/v1/chat/completions', {
+                'model': os.getenv('OPENAI_MODEL', 'gpt-5.4-mini'),
+                'messages': [{'role': 'system', 'content': PROMPT},
+                             {'role': 'user', 'content': payload}],
+                'response_format': {'type': 'json_object'}, 'store': False,
+                'reasoning_effort': 'none', 'max_completion_tokens': 400
+            }, {'Authorization': 'Bearer ' + key}, 10)
+            usage = response.get('usage', {})
+            print('Токены вход/выход', usage.get('prompt_tokens'), usage.get('completion_tokens'))
+            content = response['choices'][0]['message']['content']
+        result = json.loads(content)['choices']
         if type(result) is not list or len(result) != len(items):
             raise ValueError
         for item, pair in zip(items, result):
@@ -51,13 +63,17 @@ def recommend(signals):
                 raise ValueError
         return result
     except Exception as exc:
-        print('Резервный режим', type(exc).__name__)
+        print('Резервный режим', type(exc).__name__, getattr(exc, 'code', ''))
         return None
 
 
 def report(raw):
     header, signals = analyze(read(raw))
-    return render(header, signals, recommend(signals))
+    choices = recommend(signals)
+    text = render(header, signals, choices)
+    if choices and os.getenv('GEMINI_API_KEY'):
+        text += ' (Gemini)'
+    return text
 
 
 def telegram(method, **params):

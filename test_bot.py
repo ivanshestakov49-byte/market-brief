@@ -11,7 +11,7 @@ from analysis import read, analyze
 SAMPLE = (bot.ROOT / 'sample.csv').read_bytes()
 
 
-@patch.dict(bot.os.environ, {'OPENAI_API_KEY': '', 'ALLOWED_CHAT_ID': ''})
+@patch.dict(bot.os.environ, {'GEMINI_API_KEY': '', 'OPENAI_API_KEY': '', 'ALLOWED_CHAT_ID': ''})
 class Tests(unittest.TestCase):
     def test_demo(self):
         text = bot.report(SAMPLE)
@@ -44,6 +44,24 @@ class Tests(unittest.TestCase):
             self.assertEqual('переброски' in bot.report(SAMPLE), choices == valid)
         post.side_effect = TimeoutError
         self.assertIn('по правилам', bot.report(SAMPLE))
+
+    @patch('bot.post')
+    def test_gemini(self, post):
+        bot.os.environ.update(GEMINI_API_KEY='test', OPENAI_API_KEY='unused')
+        choices = [['low',0],['waste',0],['ads',0],['ads',1],['over',0]]
+        part = {'text': json.dumps({'choices': choices})}
+        post.return_value = {'candidates': [{'content': {'parts': [part]}}]}
+        text = bot.report(SAMPLE)
+        self.assertIn('(Gemini)', text)
+        self.assertIn('поисковым запросам', text)
+        url, data, headers, timeout = post.call_args.args
+        self.assertIn('generativelanguage.googleapis.com', url)
+        self.assertEqual(headers, {'x-goog-api-key': 'test'})
+        self.assertNotIn('LAMP-01', str(data))
+        post.reset_mock()
+        post.return_value = {'candidates': []}
+        self.assertIn('по правилам', bot.report(SAMPLE))
+        post.assert_called_once()
 
     @patch('bot.urlopen')
     @patch('bot.telegram')
