@@ -1,7 +1,7 @@
 import csv
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, contextmanager
 from journal import Trace, failure
 import json
 import os
@@ -23,10 +23,42 @@ PROMPT = """Ты помогаешь менеджеру магазина. Для 
 на товар в исходном порядке. В паре ключ сигнала и индекс действия с нуля."""
 
 
-def post(url, data, headers=None, timeout=30):
-    req = Request(url, json.dumps(data).encode(), {'Content-Type': 'application/json', **(headers or {})})
-    with urlopen(req, timeout=timeout) as response:
-        return json.load(response)
+@contextmanager
+def stage(log, title, action):
+    log(title, action, 'start')
+    start = time.monotonic()
+    info = []
+    try:
+        yield info
+    except Exception as exc:
+        elapsed = (time.monotonic() - start) * 1000
+        log(title, f'Ошибка · {failure(exc)} · {elapsed:.2f} мс', 'error')
+        raise
+    else:
+        elapsed = (time.monotonic() - start) * 1000
+        log(title, 'Успешно · ' + ' · '.join([*info, f'{elapsed:.2f} мс']))
+
+
+def post(url, data, headers=None, timeout=30, *, log=None, operation='API'):
+    log = log or Trace()
+    raw = json.dumps(data).encode()
+    req = Request(url, raw, {'Content-Type': 'application/json', **(headers or {})})
+    with stage(log, operation, f'POST · {len(raw)} байт · тайм-аут {timeout} с') as info:
+        with urlopen(req, timeout=timeout) as response:
+            body = response.read()
+            log(operation, f'Ответ HTTP {response.status} · {len(body)} байт')
+            result = json.loads(body)
+            if operation.startswith('Telegram'):
+                if result.get('ok') is not True:
+                    raise RuntimeError('Telegram API')
+                info.append('ok=true')
+                if operation.endswith('getUpdates'):
+                    info.append(f"обновлений {len(result['result'])}")
+            elif operation.startswith('Gemini'):
+                usage = result.get('usageMetadata') or {}
+                info.append(f"токены вход/выход/всего: {usage.get('promptTokenCount', '—')}/"
+                            f"{usage.get('candidatesTokenCount', '—')}/{usage.get('totalTokenCount', '—')}")
+            return result
 
 
 class GeminiQuotaError(Exception):
@@ -66,7 +98,7 @@ def choose(signals, log, attempt):
             {'systemInstruction': {'parts': [{'text': PROMPT}]},
              'contents': [{'role': 'user', 'parts': [{'text': payload}]}],
              'generationConfig': {'responseMimeType': 'application/json'}},
-            {'x-goog-api-key': gemini}, 30)
+            {'x-goog-api-key': gemini}, 30, log=log, operation='Gemini · generateContent')
         content = response['candidates'][0]['content']['parts'][0]['text']
     else:
         response = post('https://api.openai.com/v1/chat/completions', {
@@ -75,7 +107,7 @@ def choose(signals, log, attempt):
                          {'role': 'user', 'content': payload}],
             'response_format': {'type': 'json_object'}, 'store': False,
             'reasoning_effort': 'none', 'max_completion_tokens': 400
-        }, {'Authorization': 'Bearer ' + key}, 10)
+        }, {'Authorization': 'Bearer ' + key}, 10, log=log, operation='OpenAI · chat/completions')
         usage = response.get('usage', {})
         print('Токены вход/выход', usage.get('prompt_tokens'), usage.get('completion_tokens'))
         content = response['choices'][0]['message']['content']
@@ -89,15 +121,22 @@ def choose(signals, log, attempt):
         code, index = pair
         if code not in item['options'] or type(index) is not int or not 0 <= index < len(ACTIONS[code]):
             raise ValueError
+    log('Python · проверка JSON', f'Допустимых рекомендаций {len(result)} из {len(items)}')
     return result
 
 
 def report(raw, log=None):
     log = log or Trace()
     log('Проверка CSV', f'{len(raw)} байт')
-    days = read(raw)
+    with stage(log, 'Python · read', 'Декодирование UTF-8, проверка столбцов, дат, дублей и полноты') as info:
+        days = read(raw)
+        info.append(f'строк {sum(map(len, days.values()))}')
     log('Данные проверены', f'Дней {len(days)}, товаров {len(days[max(days)])}')
-    header, signals = analyze(days)
+    with stage(log, 'Python · analyze', 'Расчёт выручки, заказов, ДРР, запаса и риска за 7 дней') as info:
+        header, signals = analyze(days)
+        labels = {'empty':'нет остатка', 'low':'дефицит', 'waste':'реклама без заказов',
+                  'ads':'высокая ДРР', 'drop':'падение заказов', 'over':'избыток'}
+        info.extend(f'{name}: {sum(key in row[3] for row in signals)}' for key, name in labels.items())
     log('Расчёт завершён', f'Требуют внимания {len(signals)}, срочных {sum(not x[0] for x in signals)}')
     choices = recommend(signals, log)
     if not signals:
@@ -106,18 +145,23 @@ def report(raw, log=None):
         log('Выбор проверен', f'Рекомендаций {len(choices)}')
     else:
         log('Резервный режим', 'Действия по правилам', 'warn')
-    text = render(header, signals, choices)
+    with stage(log, 'Python · render', 'Сборка сообщения для Telegram') as info:
+        text = render(header, signals, choices)
+        info.append(f'карточек {min(5, len(signals))}')
     if choices and os.getenv('GEMINI_API_KEY'):
         text += ' (Gemini)'
     return text
 
 
-def telegram(method, **params):
-    return post('https://api.telegram.org/bot' + os.environ['TELEGRAM_BOT_TOKEN'] + '/' + method, params)['result']
+def telegram(method, *, log=None, **params):
+    return post('https://api.telegram.org/bot' + os.environ['TELEGRAM_BOT_TOKEN'] + '/' + method, params,
+                log=log, operation='Telegram · ' + method)['result']
 
 
-def handle(msg, db, pool=None):
+def handle(msg, db, pool=None, poll=None):
     log = Trace()
+    if poll:
+        log('Telegram · входящее сообщение', f'Получено через getUpdates · запрос {poll}')
     if msg['chat']['type'] != 'private':
         log('Пропуск', 'Групповой чат')
         return
@@ -137,7 +181,7 @@ def handle(msg, db, pool=None):
     pending = []
     def notice():
         try:
-            sent = telegram('sendMessage', chat_id=chat, text='Обрабатываю данные, готовлю сводку…')
+            sent = telegram('sendMessage', log=log, chat_id=chat, text='Обрабатываю данные, готовлю сводку…')
             pending.append(sent['message_id'])
             log('Уведомление', 'Обработка дольше 5 секунд')
         except Exception as exc:
@@ -148,6 +192,7 @@ def handle(msg, db, pool=None):
         timer.start()
 
     def run():
+        log('Python · handle', 'Начало обработки в рабочем потоке')
         try:
             if pool:
                 with closing(sqlite3.connect(ROOT / 'history.sqlite')) as conn:
@@ -163,13 +208,13 @@ def handle(msg, db, pool=None):
                 timer.join()
         if pending:
             try:
-                telegram('editMessageText', chat_id=chat, message_id=pending[0], text=body)
+                telegram('editMessageText', log=log, chat_id=chat, message_id=pending[0], text=body)
                 log('Ответ доставлен', 'Уведомление заменено результатом')
                 return
             except Exception as exc:
                 log('Ошибка замены', failure(exc), 'warn')
         try:
-            telegram('sendMessage', chat_id=chat, text=body)
+            telegram('sendMessage', log=log, chat_id=chat, text=body)
             log('Ответ доставлен', 'Telegram')
         except Exception as exc:
             log('Ошибка отправки', failure(exc), 'error')
@@ -181,7 +226,8 @@ def handle(msg, db, pool=None):
 
 def prepare(cmd, doc, chat, db, log):
     if cmd == '/last':
-        row = db.execute('SELECT body FROM reports WHERE chat=? ORDER BY id DESC LIMIT 1', (chat,)).fetchone()
+        with stage(log, 'SQLite · SELECT', 'Поиск последней сводки'):
+            row = db.execute('SELECT body FROM reports WHERE chat=? ORDER BY id DESC LIMIT 1', (chat,)).fetchone()
         log('История', 'Найдена сводка' if row else 'Пусто')
         body = row[0] if row else 'Сводок пока нет.'
     elif cmd == '/demo' or doc:
@@ -193,14 +239,15 @@ def prepare(cmd, doc, chat, db, log):
                 if not doc.get('file_name', '').lower().endswith('.csv') or doc.get('file_size', 0) > LIMIT:
                     raise ValueError('Пришлите CSV до 100 КБ.')
                 log('Загрузка', 'Запрос файла в Telegram')
-                path = telegram('getFile', file_id=doc['file_id'])['file_path']
-                with urlopen('https://api.telegram.org/file/bot' + os.environ['TELEGRAM_BOT_TOKEN'] + '/' + path,
+                path = telegram('getFile', log=log, file_id=doc['file_id'])['file_path']
+                with stage(log, 'Telegram · скачивание', 'GET · тайм-аут 15 с') as info, urlopen('https://api.telegram.org/file/bot' + os.environ['TELEGRAM_BOT_TOKEN'] + '/' + path,
                              timeout=15) as response:
                     raw = response.read(LIMIT+1)
+                    info.append(f'HTTP {getattr(response, "status", 200)} · {len(raw)} байт')
                 if len(raw) > LIMIT:
                     raise ValueError('Файл больше 100 КБ.')
             body = report(raw, log)
-            with db:
+            with stage(log, 'SQLite · INSERT', 'Запись сводки и подтверждение транзакции'), db:
                 db.execute('INSERT INTO reports(chat,body) VALUES (?,?)', (chat, body))
             log('Сохранено', 'Сводка записана в SQLite')
         except GeminiQuotaError as exc:
@@ -230,14 +277,21 @@ def main():
     db = sqlite3.connect(ROOT / 'history.sqlite')
     db.execute('CREATE TABLE IF NOT EXISTS reports(id INTEGER PRIMARY KEY, chat INTEGER, body TEXT, created DEFAULT CURRENT_TIMESTAMP)')
     pool = ThreadPoolExecutor(max_workers=3)
-    Trace()('Запуск', 'Бот принимает сообщения')
+    boot = Trace()
+    boot('Python · запуск', f'Версия {sys.version.split()[0]} · 3 рабочих потока')
+    try:
+        telegram('getMe', log=boot)
+        boot('Telegram · связь установлена', 'Токен бота принят')
+    except Exception as exc:
+        boot('Telegram · проверка связи', failure(exc), 'error')
     offset = 0
     while True:
         try:
-            for update in telegram('getUpdates', offset=offset, timeout=20, allowed_updates=['message']):
+            poll = Trace()
+            for update in telegram('getUpdates', log=poll, offset=offset, timeout=20, allowed_updates=['message']):
                 offset = update['update_id']+1
                 if 'message' in update:
-                    handle(update['message'], db, pool)
+                    handle(update['message'], db, pool, poll.ref)
         except Exception as exc:
             Trace()('Ошибка Telegram', failure(exc), 'error')
             print('Ошибка подключения или обработки', type(exc).__name__, getattr(exc, 'code', ''))

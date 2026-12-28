@@ -3,7 +3,7 @@ import io
 import json
 import sqlite3
 import unittest
-from unittest.mock import patch
+from unittest.mock import patch, ANY, Mock
 
 import bot
 from analysis import read, analyze
@@ -74,7 +74,7 @@ class Tests(unittest.TestCase):
         download.return_value = io.BytesIO(SAMPLE)
         chat = {'type':'private','id':1}
         bot.handle({'chat':chat,'document':{'file_name':'f.csv','file_id':'1'}}, db)
-        tg.assert_called_with('sendMessage',chat_id=1,text=bot.report(SAMPLE))
+        tg.assert_called_with('sendMessage', log=ANY,chat_id=1,text=bot.report(SAMPLE))
         bot.handle({'chat':chat,'text':'/last'}, db)
         self.assertIn('5 из 12', tg.call_args.kwargs['text'])
         chat['id'] = 2
@@ -92,10 +92,10 @@ class Tests(unittest.TestCase):
         post.side_effect = bot.HTTPError('https://example.org', 429, 'quota', {}, io.BytesIO())
         chat = {'type':'private','id':1}
         bot.handle({'chat':chat, 'text':'/demo'}, db)
-        tg.assert_called_with('sendMessage', chat_id=1,
+        tg.assert_called_with('sendMessage', log=ANY, chat_id=1,
                               text='Лимиты обращений в Gemini исчерпаны. Попробуйте позже.')
         bot.handle({'chat':chat, 'text':'/last'}, db)
-        tg.assert_called_with('sendMessage', chat_id=1, text='previous')
+        tg.assert_called_with('sendMessage', log=ANY, chat_id=1, text='previous')
         post.assert_called_once()
 
     @patch('bot.post')
@@ -125,4 +125,27 @@ class Tests(unittest.TestCase):
         bot.handle({'chat':{'type':'private','id':10},'text':'/demo'}, db)
         self.assertEqual(tg.call_count, 2)
         self.assertIn('Обрабатываю', tg.call_args_list[0].kwargs['text'])
-        tg.assert_called_with('editMessageText', chat_id=10, message_id=44, text='готово')
+        tg.assert_called_with('editMessageText', log=ANY, chat_id=10, message_id=44, text='готово')
+
+    @patch('bot.urlopen')
+    def test_api_details(self, network):
+        log = Mock()
+        response = network.return_value.__enter__.return_value
+        response.status = 200
+        response.read.return_value = b'{"ok":true,"result":[]}'
+        bot.os.environ['TELEGRAM_BOT_TOKEN'] = 'hidden-token'
+        bot.telegram('getUpdates', log=log)
+        response.read.return_value = b'{"usageMetadata":{"totalTokenCount":123}}'
+        bot.post('https://example.org', {'secret':'hidden-data'}, log=log, operation='Gemini')
+        calls = str(log.call_args_list)
+        for word in ('HTTP 200', 'getUpdates', 'ok=true', '123', 'мс'):
+            self.assertIn(word, calls)
+        self.assertNotIn('hidden-', calls)
+
+    @patch('bot.urlopen', side_effect=TimeoutError)
+    def test_api_failure(self, network):
+        log = Mock()
+        with self.assertRaises(TimeoutError):
+            bot.post('https://example.org', {}, log=log, operation='Gemini')
+        self.assertIn('TimeoutError', str(log.call_args_list))
+        self.assertEqual(log.call_args.args[-1], 'error')
