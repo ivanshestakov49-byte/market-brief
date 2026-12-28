@@ -67,6 +67,7 @@ class Tests(unittest.TestCase):
     @patch('bot.telegram')
     def test_upload_and_history(self, tg, download):
         db = sqlite3.connect(':memory:')
+        self.addCleanup(db.close)
         db.execute('CREATE TABLE reports(id INTEGER PRIMARY KEY, chat INTEGER, body TEXT)')
         bot.os.environ['TELEGRAM_BOT_TOKEN'] = 'test'
         tg.return_value = {'file_path':'file.csv'}
@@ -80,31 +81,25 @@ class Tests(unittest.TestCase):
         bot.handle({'chat':chat,'text':'/last'}, db)
         self.assertIn('пока нет', tg.call_args.kwargs['text'])
 
-    @patch('bot.time.time')
-    def test_quota(self, clock):
-        db = sqlite3.connect(':memory:')
-        clock.return_value = 0
-        for i in range(3):
-            self.assertIsNone(bot.reserve_gemini(db, 1))
-        self.assertIn('минутный', bot.reserve_gemini(db, 2))
-        clock.return_value = 60
-        for i in range(2):
-            self.assertIsNone(bot.reserve_gemini(db, 1))
-        self.assertIn('24 часа', bot.reserve_gemini(db, 1))
-        for i in range(25):
-            clock.return_value += 61
-            self.assertIsNone(bot.reserve_gemini(db, i+2))
-        self.assertIn('24 часа', bot.reserve_gemini(db, 99))
-        clock.return_value = 86400
-        self.assertIsNone(bot.reserve_gemini(db, 1))
-
-    @patch('bot.post', side_effect=TimeoutError)
-    def test_gemini_block(self, post):
+    @patch('bot.telegram')
+    @patch('bot.post')
+    def test_quota_message(self, post, tg):
         bot.os.environ['GEMINI_API_KEY'] = 'test'
         db = sqlite3.connect(':memory:')
-        for i in range(3):
-            bot.report(SAMPLE, db, i)
-        text = bot.report(SAMPLE, db, 42)
-        self.assertIn('минутный', text)
-        self.assertIn('по правилам', text)
-        self.assertEqual(post.call_count, 3)
+        self.addCleanup(db.close)
+        db.execute('CREATE TABLE reports(id INTEGER PRIMARY KEY, chat INTEGER, body TEXT)')
+        db.execute("INSERT INTO reports(chat,body) VALUES(1,'previous')")
+        post.side_effect = bot.HTTPError('https://example.org', 429, 'quota', {}, io.BytesIO())
+        chat = {'type':'private','id':1}
+        bot.handle({'chat':chat, 'text':'/demo'}, db)
+        tg.assert_called_with('sendMessage', chat_id=1,
+                              text='Лимиты обращений в Gemini исчерпаны. Попробуйте позже.')
+        bot.handle({'chat':chat, 'text':'/last'}, db)
+        tg.assert_called_with('sendMessage', chat_id=1, text='previous')
+        post.assert_called_once()
+
+    @patch('bot.post')
+    def test_service_unavailable(self, post):
+        bot.os.environ['GEMINI_API_KEY'] = 'test'
+        post.side_effect = bot.HTTPError('https://example.org', 503, 'unavailable', {}, io.BytesIO())
+        self.assertIn('по правилам', bot.report(SAMPLE))

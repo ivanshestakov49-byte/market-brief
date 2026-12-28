@@ -5,6 +5,7 @@ import sqlite3
 import sys
 import time
 from pathlib import Path
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from analysis import ACTIONS, analyze, read, render
@@ -22,6 +23,10 @@ def post(url, data, headers=None, timeout=30):
     req = Request(url, json.dumps(data).encode(), {'Content-Type': 'application/json', **(headers or {})})
     with urlopen(req, timeout=timeout) as response:
         return json.load(response)
+
+
+class GeminiQuotaError(Exception):
+    pass
 
 
 def recommend(signals):
@@ -63,35 +68,15 @@ def recommend(signals):
                 raise ValueError
         return result
     except Exception as exc:
+        if gemini and isinstance(exc, HTTPError) and exc.code == 429:
+            exc.close()
+            raise GeminiQuotaError('Лимиты обращений в Gemini исчерпаны. Попробуйте позже.') from exc
         print('Резервный режим', type(exc).__name__, getattr(exc, 'code', ''))
         return None
 
 
-def reserve_gemini(db, chat):
-    """Count attempts before network I/O, including timeouts and API errors."""
-    with db:
-        db.execute('BEGIN IMMEDIATE')
-        now = time.time()
-        db.execute('CREATE TABLE IF NOT EXISTS gemini_calls(chat INTEGER, ts REAL)')
-        db.execute('DELETE FROM gemini_calls WHERE ts <= ?', (now - 86400,))
-        total, personal, recent = db.execute(
-            'SELECT COUNT(*), COUNT(CASE WHEN chat=? THEN 1 END), '
-            'COUNT(CASE WHEN ts>? THEN 1 END) FROM gemini_calls',
-            (chat, now - 60)).fetchone()
-        if personal >= 5 or total >= 30:
-            return 'Лимит Gemini за последние 24 часа исчерпан.'
-        if recent >= 3:
-            return 'Достигнут минутный лимит Gemini.'
-        db.execute('INSERT INTO gemini_calls VALUES (?, ?)', (chat, now))
-    return None
-
-
-def report(raw, db=None, chat=0):
+def report(raw):
     header, signals = analyze(read(raw))
-    if signals and db is not None and os.getenv('GEMINI_API_KEY'):
-        limit = reserve_gemini(db, chat)
-        if limit:
-            return render(header, signals, None) + '\n' + limit
     choices = recommend(signals)
     text = render(header, signals, choices)
     if choices and os.getenv('GEMINI_API_KEY'):
@@ -127,9 +112,11 @@ def handle(msg, db):
                     raw = response.read(LIMIT+1)
                 if len(raw) > LIMIT:
                     raise ValueError('Файл больше 100 КБ.')
-            body = report(raw, db, chat)
+            body = report(raw)
             with db:
                 db.execute('INSERT INTO reports(chat,body) VALUES (?,?)', (chat, body))
+        except GeminiQuotaError as exc:
+            body = str(exc)
         except (UnicodeError, csv.Error):
             body = 'Проверьте кодировку UTF-8 и формат CSV.'
         except ValueError as exc:
@@ -142,12 +129,10 @@ def handle(msg, db):
 
 def main():
     if len(sys.argv) > 1:
-        raw = Path(sys.argv[1]).read_bytes()
-        if os.getenv('GEMINI_API_KEY'):
-            with sqlite3.connect(ROOT / 'history.sqlite') as db:
-                print(report(raw, db))
-        else:
-            print(report(raw))
+        try:
+            print(report(Path(sys.argv[1]).read_bytes()))
+        except GeminiQuotaError as exc:
+            sys.exit(str(exc))
         return
     if not os.getenv('TELEGRAM_BOT_TOKEN'):
         sys.exit('Задайте TELEGRAM_BOT_TOKEN в .env')
